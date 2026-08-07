@@ -1,6 +1,6 @@
 # Muse Meet
 
-Browser-based video meetings with an AI layer. Join by link, no account needed.
+Browser-based video meetings with an AI layer. Join by link, no account needed. 
 
 **Stack:** Next.js 16 · React 19 · LiveKit SFU · PostgreSQL + Prisma · Auth.js v5 · Tailwind
 
