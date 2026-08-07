@@ -1,0 +1,582 @@
+// Muse Meet v2 — data model
+//
+// Replaces the v1 boilerplate (User/Post) and the in-memory room state that
+// lived in mini-services/meeting-service/index.ts.
+//
+// Provider note: this targets PostgreSQL, not SQLite. Prisma enums are
+// unsupported on SQLite, and room/participant concurrency needs real row
+// locking. For local dev run Postgres via Docker:
+//
+//   docker run -d --name musemeet-pg -p 5432:5432 \
+//     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=musemeet postgres:16
+//
+// Phase 2 adds pgvector for document retrieval — enable the extension then.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto]
+  // Phase 2: add `vector` here once document retrieval lands.
+}
+
+// ══════════════════════════════════════════════════════════════
+// Identity
+// ══════════════════════════════════════════════════════════════
+
+model User {
+  id    String  @id @default(cuid())
+  // Phone is primary for India — email-first signup suppresses conversion
+  // badly there. Email stays optional and secondary.
+  phone String? @unique
+  email String? @unique
+
+  // `name` and `image` are named to match the Auth.js Prisma adapter, which
+  // binds by field name. Do not rename them to displayName/avatarUrl —
+  // the adapter will silently fail to populate them on OAuth signup.
+  name   String?
+  image  String?
+  handle String  @unique
+
+  locale String @default("en")
+
+  /**
+   * Guests join a meeting with a name and no account — the Zoom/Meet model.
+   * They are real User rows so RoomParticipant keeps a single foreign key
+   * and participant tracking works unchanged.
+   *
+   * Guests can never be promoted to HOST (see decideJoin), are excluded from
+   * contribution scoring, and unused rows are pruned weekly.
+   */
+  isGuest Boolean @default(false)
+
+  // ISO-3166 alpha-2. Drives pricing, data residency and which compliance
+  // regime applies. See spec section 8.
+  country     String    @default("IN")
+  // Required for DPDP minor protections and UK OSA age assurance.
+  dateOfBirth DateTime?
+  isVerified  Boolean   @default(false)
+
+  // Platform-level moderation. `suspendedAt` blocks joining any room —
+  // checked in decideJoin, so it takes effect on the next token request
+  // rather than whenever a client happens to reload.
+  isAdmin     Boolean   @default(false)
+  suspendedAt DateTime?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Auth.js
+  emailVerified DateTime?
+  accounts      Account[]
+  sessions      Session[]
+
+  creator        CreatorProfile?
+  subscription   Subscription?
+  streak         Streak?
+  hostedRooms    Room[]            @relation("RoomHost")
+  participations RoomParticipant[]
+  messages       Message[]
+  documents      Document[]
+  badges         UserBadge[]
+  following      Follow[]          @relation("Follower")
+  followers      Follow[]          @relation("Creator")
+  questions      Question[]
+  pollVotes      PollVote[]
+  questionUpvotes QuestionUpvote[]
+  reportsMade    Report[]          @relation("Reporter")
+  reportsAgainst Report[]          @relation("ReportedUser")
+  bans           RoomBan[]         @relation("BannedUser")
+  bansIssued     RoomBan[]         @relation("BannedBy")
+
+  @@index([country])
+}
+
+// ── Auth.js (NextAuth v5) ──────────────────────────────────────
+// Standard adapter models. Do not rename fields — the adapter maps by name.
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expires      DateTime
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+model CreatorProfile {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bio           String?
+  bannerUrl     String?
+  verified      Boolean  @default(false)
+  followerCount Int      @default(0)
+  // Razorpay Route (IN) or Stripe Connect (UK) account id. Payouts require
+  // KYC and TDS withholding in India — see spec section 5.2.
+  payoutAccount String?
+  payoutStatus  String   @default("unverified")
+  createdAt     DateTime @default(now())
+}
+
+model Follow {
+  followerId String
+  creatorId  String
+  follower   User     @relation("Follower", fields: [followerId], references: [id], onDelete: Cascade)
+  creator    User     @relation("Creator", fields: [creatorId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@id([followerId, creatorId])
+  @@index([creatorId])
+}
+
+// ══════════════════════════════════════════════════════════════
+// Rooms
+// ══════════════════════════════════════════════════════════════
+
+enum RoomVisibility {
+  PUBLIC
+  UNLISTED
+  PRIVATE
+}
+
+enum RoomKind {
+  MEETING // everyone can publish — standard call
+  STAGE // speaker/listener split — creator broadcasts
+  BREAKOUT // child of a parent MEETING
+}
+
+enum ParticipantRole {
+  HOST
+  COHOST
+  SPEAKER
+  LISTENER
+}
+
+model Room {
+  id    String  @id @default(cuid())
+  // Human-shareable, e.g. "abc-1234-xyz". Also the LiveKit room name.
+  slug  String  @unique
+  title String
+  topic String?
+
+  kind       RoomKind       @default(MEETING)
+  visibility RoomVisibility @default(PRIVATE)
+
+  hostId String
+  host   User   @relation("RoomHost", fields: [hostId], references: [id])
+
+  categoryId String?
+  category   Category? @relation(fields: [categoryId], references: [id])
+  language   String    @default("en")
+
+  maxParticipants Int        @default(50)
+  themeId         String?
+  theme           RoomTheme? @relation(fields: [themeId], references: [id])
+
+  isRecording Boolean @default(false)
+  // Recording requires announcement, visible indicator and per-participant
+  // consent capture. See spec section 8.2 — a legal requirement, not a
+  // UX nicety.
+  recordingConsentRequired Boolean @default(true)
+
+  scheduledAt DateTime?
+  startedAt   DateTime?
+  endedAt     DateTime?
+
+  // Breakout rooms are child Rooms pointing at their parent.
+  parentRoomId String?
+  parentRoom   Room?   @relation("Breakouts", fields: [parentRoomId], references: [id])
+  breakouts    Room[]  @relation("Breakouts")
+
+  region    String   @default("ap-south-1")
+  createdAt DateTime @default(now())
+
+  participants RoomParticipant[]
+  messages     Message[]
+  documents    Document[]
+  transcripts  TranscriptSegment[]
+  artifacts    AIArtifact[]
+  recordings   Recording[]
+  polls        Poll[]
+  questions    Question[]
+  bans         RoomBan[]
+
+  @@index([visibility, startedAt])
+  @@index([categoryId, visibility])
+  @@index([hostId])
+  @@index([parentRoomId])
+}
+
+model RoomParticipant {
+  id     String          @id @default(cuid())
+  roomId String
+  room   Room            @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId String
+  user   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   ParticipantRole @default(LISTENER)
+
+  joinedAt DateTime  @default(now())
+  leftAt   DateTime?
+
+  // Deliberately NOT raw presence time. Contribution scoring uses these,
+  // because presence-based ranking rewards idling. See spec section 5.8.
+  activeSec Int @default(0) // verified active: spoke, reacted, chatted
+  spokeSec  Int @default(0) // VAD-confirmed speaking time
+
+  @@unique([roomId, userId])
+  @@index([userId, joinedAt])
+}
+
+model Category {
+  id    String  @id @default(cuid())
+  slug  String  @unique
+  name  String
+  icon  String?
+  order Int     @default(0)
+  rooms Room[]
+}
+
+model RoomTheme {
+  id   String @id @default(cuid())
+  name String
+  // Generated once at room creation from title + category, then cached.
+  // Regenerating per-user or per-render is exactly the kind of AI spend
+  // that adds nothing. See spec section 5.7.
+  palette   Json
+  bgUrl     String?
+  isPreset  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  rooms     Room[]
+}
+
+// ══════════════════════════════════════════════════════════════
+// Content
+// ══════════════════════════════════════════════════════════════
+
+model Message {
+  id        String   @id @default(cuid())
+  roomId    String
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  content   String
+  createdAt DateTime @default(now())
+
+  @@index([roomId, createdAt])
+}
+
+model Document {
+  id            String  @id @default(cuid())
+  roomId        String
+  room          Room    @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  uploaderId    String
+  uploader      User    @relation(fields: [uploaderId], references: [id])
+  name          String
+  storageKey    String
+  charCount     Int
+  extractedText String?
+
+  createdAt DateTime        @default(now())
+  chunks    DocumentChunk[]
+
+  @@index([roomId])
+}
+
+// Phase 2: retrieval instead of prompt-stuffing. v1 pasted whole documents
+// into every request, which is the main driver of AI latency.
+model DocumentChunk {
+  id         String   @id @default(cuid())
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  content    String
+  ordinal    Int
+  // Enable the `vector` extension and swap to Unsupported("vector(1536)")
+  // when embeddings land.
+  // embedding Unsupported("vector(1536)")?
+
+  @@index([documentId, ordinal])
+}
+
+// The foundation the whole AI layer depends on. Because each participant
+// publishes their own LiveKit track, speaker attribution is free — no
+// diarization model needed. See spec section 4.4.
+model TranscriptSegment {
+  id        String  @id @default(cuid())
+  roomId    String
+  room      Room    @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  speakerId String?
+  text      String
+  language  String  @default("en")
+  startMs   Int
+  endMs     Int
+  isFinal   Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  @@index([roomId, startMs])
+}
+
+enum ArtifactType {
+  SUMMARY
+  ACTION_ITEMS
+  DECISIONS
+  CATCHUP
+  FACT_CHECK
+  BREAKOUT_DIGEST
+}
+
+model AIArtifact {
+  id     String       @id @default(cuid())
+  roomId String
+  room   Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  type   ArtifactType
+  // Structured, not prose. Artifacts are deliverables — lists, decisions,
+  // owners — not chat transcripts with a bot. See spec section 4.7.
+  content Json
+  // Set for personalised catch-up ("what did I miss", scoped to join time).
+  forUserId String?
+
+  createdAt DateTime @default(now())
+
+  @@index([roomId, type])
+}
+
+model Recording {
+  id          String @id @default(cuid())
+  roomId      String
+  room        Room   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  storageKey  String
+  durationSec Int    @default(0)
+  status      String @default("processing") // processing | ready | failed
+  sizeBytes   Int?
+  // Retention is plan-driven and must actually delete. DPDP and UK GDPR
+  // both grant erasure rights against real backend data.
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([roomId])
+}
+
+// ══════════════════════════════════════════════════════════════
+// Polls & Q&A
+// ══════════════════════════════════════════════════════════════
+
+model Poll {
+  id          String       @id @default(cuid())
+  roomId      String
+  room        Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  question    String
+  isAnonymous Boolean      @default(false)
+  closesAt    DateTime?
+  createdAt   DateTime     @default(now())
+  options     PollOption[]
+
+  @@index([roomId])
+}
+
+model PollOption {
+  id     String     @id @default(cuid())
+  pollId String
+  poll   Poll       @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  label  String
+  order  Int        @default(0)
+  votes  PollVote[]
+}
+
+model PollVote {
+  id       String     @id @default(cuid())
+  optionId String
+  option   PollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([optionId, userId])
+}
+
+model Question {
+  id      String @id @default(cuid())
+  roomId  String
+  room    Room   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User   @relation(fields: [userId], references: [id])
+  content String
+
+  // Denormalised counter, kept in sync with QuestionUpvote inside a
+  // transaction. Sorting on a join every render is wasteful; sorting on a
+  // counter that can drift is worse — hence both, written together.
+  upvotes Int             @default(0)
+  votes   QuestionUpvote[]
+  // Phase 2: semantic clustering so a host with 200 attendees sees
+  // 8 themes, not 200 rows.
+  clusterId  String?
+  answeredAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([roomId, upvotes])
+}
+
+/**
+ * Per-user upvote tracking.
+ *
+ * Question.upvotes started as a bare Int, which meant one person could press
+ * the button a hundred times and float their own question to the top. Same
+ * failure mode as ranking a leaderboard by presence: if a signal can be
+ * manufactured for free, it will be.
+ */
+model QuestionUpvote {
+  questionId String
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@id([questionId, userId])
+  @@index([userId])
+}
+
+// ══════════════════════════════════════════════════════════════
+// Engagement — contribution, not screen time
+// ══════════════════════════════════════════════════════════════
+
+model Streak {
+  userId       String    @id
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  currentDays  Int       @default(0)
+  longestDays  Int       @default(0)
+  lastActiveOn DateTime?
+}
+
+model Badge {
+  id          String      @id @default(cuid())
+  slug        String      @unique
+  name        String
+  description String
+  iconUrl     String?
+  users       UserBadge[]
+}
+
+model UserBadge {
+  userId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  badgeId  String
+  badge    Badge    @relation(fields: [badgeId], references: [id], onDelete: Cascade)
+  earnedAt DateTime @default(now())
+
+  @@id([userId, badgeId])
+}
+
+// Weekly snapshot of Redis sorted-set standings. Ranks contribution
+// (rooms hosted, speaking time, answers, follower growth) with daily
+// accrual caps — never total minutes on the app.
+model ContributionSnapshot {
+  id        String   @id @default(cuid())
+  userId    String
+  periodKey String // e.g. "2026-W32"
+  score     Int      @default(0)
+  rank      Int?
+  breakdown Json
+  createdAt DateTime @default(now())
+
+  @@unique([userId, periodKey])
+  @@index([periodKey, score])
+}
+
+// ══════════════════════════════════════════════════════════════
+// Commerce & safety
+// ══════════════════════════════════════════════════════════════
+
+enum Plan {
+  FREE
+  PLUS
+  CREATOR
+  BUSINESS
+}
+
+model Subscription {
+  id               String    @id @default(cuid())
+  userId           String    @unique
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan             Plan      @default(FREE)
+  provider         String? // razorpay (IN) | stripe (UK)
+  providerSubId    String?
+  status           String    @default("active")
+  currentPeriodEnd DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+}
+
+/**
+ * Per-room ban.
+ *
+ * Removing someone only ends their current connection — they can rejoin with
+ * the same link a second later. A ban is what actually keeps them out, and it
+ * is checked in decideJoin() before a token is issued.
+ */
+model RoomBan {
+  id         String   @id @default(cuid())
+  roomId     String
+  room       Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation("BannedUser", fields: [userId], references: [id], onDelete: Cascade)
+  bannedById String
+  bannedBy   User     @relation("BannedBy", fields: [bannedById], references: [id])
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  @@unique([roomId, userId])
+  @@index([userId])
+}
+
+// Public rooms make this a user-to-user service under the UK Online Safety
+// Act. A working report → review → action pipeline is a launch requirement,
+// not a follow-up. See spec section 8.1.
+model Report {
+  id             String @id @default(cuid())
+  roomId         String?
+  reportedUserId String
+  reportedUser   User   @relation("ReportedUser", fields: [reportedUserId], references: [id])
+  reporterId     String
+  reporter       User   @relation("Reporter", fields: [reporterId], references: [id])
+  reason         String
+  detail         String?
+  status         String @default("open") // open | reviewing | actioned | dismissed
+  // Transcript excerpt at time of report — evidence for review.
+  evidence   Json?
+  createdAt  DateTime  @default(now())
+  resolvedAt DateTime?
+
+  @@index([status, createdAt])
+}
