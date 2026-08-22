@@ -59,19 +59,4 @@ Written in build order. Each explains what changed and why.
 | [PHASE-4-BREAKOUTS.md](./PHASE-4-BREAKOUTS.md) | Breakout rooms |
 | [PHASE-5-MODERATION.md](./PHASE-5-MODERATION.md) | Reports, bans, suspension |
 
----
 
-## Things that will bite you
-
-- **Two tabs in one browser disconnect each other.** Identity is cookie-pinned, so the second join looks like the same person. Use a private window for a second participant.
-- **Phones can't use `http://192.168.x.x:3000`.** Camera and mic need a secure origin. Use a tunnel (`cloudflared tunnel --url http://localhost:3000`).
-- **Without a LiveKit webhook URL, rooms accumulate ghosts.** People who close their laptop are never marked as having left.
-- **Rate limiting is in-memory**, so per-process. Set `REDIS_URL` and swap the driver before running more than one instance.
-
----
-
-## Before production
-
-Public rooms are blocked at the API on purpose — a public user-to-user service carries UK Online Safety Act duties from the moment it's live. See spec §8.
-
-Self-host LiveKit before launching paid consumer tiers; managed per-minute pricing is negative margin at ₹199/month. See spec §2.3.
